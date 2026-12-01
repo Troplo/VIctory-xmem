@@ -4103,6 +4103,32 @@ impl State {
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
+        // A stage of the structure builder reads what the stage before it
+        // stored (the header's offsets, counters in scratch memory), and the
+        // console's own code between them is not a call the host sees: with
+        // no barrier the host card may run two stages at once
+        // ([`builder_barrier`]). The first dispatch after the builder's waits
+        // for it the same way.
+        if builder_barrier() {
+            static AFTER_BUILDER: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let builder = crate::pipeline::is_builder(self.pipeline as This);
+            let key = std::ptr::from_ref(list) as usize;
+            if builder || AFTER_BUILDER.load(Ordering::Relaxed) == key {
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                // SAFETY: an open list; a barrier that names no resource.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                AFTER_BUILDER.store(if builder { key } else { 0 }, Ordering::Relaxed);
+            }
+        }
         // SAFETY: an open list with everything set.
         #[cfg(feature = "diagnostics")]
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
@@ -6098,4 +6124,13 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+/// Whether the structure builder's dispatches are kept apart by a barrier:
+/// on unless `VICTORY_BVH_BARRIER=0`. Without it the stage that answers a
+/// structure's compacted size could read the structure's header before the
+/// stage building it had stored its node count, causing clones to overrun
+/// adjacent structures.
+fn builder_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_none_or(|v| v != "0"))
 }

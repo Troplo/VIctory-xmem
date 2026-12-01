@@ -689,6 +689,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loops that walk ray-tracing structures: header -> (header RPO, last RPO).
+    walks: HashMap<usize, (usize, usize)>,
+    /// Cached: whether this program contains an `image_bvh*` instruction.
+    rays: Option<bool>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     shadow_exits: bool,
@@ -2702,6 +2706,8 @@ impl<'a> Lower<'a> {
             cur_ir: 0,
             code_table: None,
             counters: HashMap::new(),
+            walks: HashMap::new(),
+            rays: None,
             abort: None,
             shadow_exits: false,
             write_pages: false,
@@ -3374,6 +3380,26 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+                if let Some(last) = p.blocks[b]
+                    .preds
+                    .iter()
+                    .filter(|&&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q])
+                    .map(|&q| self.rpo[q])
+                    .max()
+                {
+                    let walks = order.iter().any(|&q| {
+                        (self.rpo[b]..=last).contains(&self.rpo[q])
+                            && p.blocks[q].insts.iter().any(|i| {
+                                matches!(
+                                    i.name(),
+                                    "image_bvh_intersect_ray" | "image_bvh64_intersect_ray"
+                                )
+                            })
+                    });
+                    if walks {
+                        self.walks.insert(b, (self.rpo[b], last));
+                    }
+                }
             }
         }
 
@@ -5875,6 +5901,21 @@ impl<'a> Lower<'a> {
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
+    /// Whether the program has a ray-tracing node test.
+    fn traces_rays(&mut self) -> bool {
+        if self.rays.is_none() {
+            let p = self.x.p;
+            self.rays = Some(
+                p.blocks
+                    .iter()
+                    .any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
+            );
+        }
+        self.rays == Some(true)
+    }
+
+    /// Whether an f32 value is NaN, tested in integer arithmetic so host drivers
+    /// do not fold `fcmp uno` away under fast-math.
     fn is_nan_f32(&mut self, f: V) -> V {
         let c = self.cur;
         let bits = self.as_int(f);
@@ -16309,6 +16350,21 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // In programs that trace rays (on unless `VICTORY_RT_NAN_KEEP=0`), a
+            // value with a NaN is not stored: the texel keeps what it held instead
+            // of turning into a black tile.
+            let nan_at = if self.traces_rays() && super::rt_nan_keep() {
+                let mut any = self.s.m.bool(false);
+                for v in &vals {
+                    let nan = self.is_nan_f32(*v);
+                    any = self.s.m.bin(self.cur, Bin::Or, any, nan);
+                }
+                let on = self.s.m.bool(true);
+                let fine = self.s.m.bin(self.cur, Bin::Xor, any, on);
+                Some(self.begin_guarded(Some(fine)))
+            } else {
+                None
+            };
             let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let mut args = vec![h];
             args.extend(cs);
@@ -16323,6 +16379,9 @@ impl<'a> Lower<'a> {
                 67,
                 &args,
             );
+            if let Some(nan_at) = nan_at {
+                self.end_guarded(nan_at, &[]);
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -18396,6 +18455,28 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         }
+    }
+
+    /// For a node test in native block `b`: whether the innermost walk
+    /// through a ray-tracing structure it is in (`walks`) has taken
+    /// [`super::walk_limit`] steps. From there on the test finds nothing, so
+    /// the title's walk empties its stack and ends with what it found.
+    pub(super) fn walk_over(&mut self, b: usize) -> Option<V> {
+        let at = *self.rpo.get(b)?;
+        let (&header, _) = self
+            .walks
+            .iter()
+            .filter(|&(_, &(lo, hi))| lo <= at && at <= hi)
+            .max_by_key(|&(_, &(lo, _))| lo)?;
+        if super::walk_limit() == 0 {
+            return None;
+        }
+        let count = self.counters.get(&header)?.0;
+        let limit = self.s.m.i32(super::walk_limit());
+        let c = self.cur;
+        let over = self.s.m.cmp(c, pred::IUGE, count, limit);
+        self.s.m.tag(over, Tag::Counter);
+        Some(over)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

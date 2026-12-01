@@ -141,6 +141,96 @@ pub(crate) fn in_place() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_IN_PLACE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the index and vertex buffers the builder's leaf unpacking stage
+/// reads are made ready before it runs: on unless `VICTORY_BVH_GEOMETRY=0`.
+fn geometry_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_GEOMETRY").is_none_or(|v| v != "0"))
+}
+
+/// The geometry records at `table` in title memory, while they look like
+/// D3D12 triangle records (48 bytes: transform, index format, vertex
+/// format, index count, vertex count, index buffer, vertex buffer, stride;
+/// the leaf stage's third view): each one's index buffer and its bytes (0
+/// without one) and vertex buffer and its bytes.
+fn geometry_records(table: u64) -> Vec<(u64, u64, u64, u64)> {
+    const RECORD: usize = 48;
+    const MOST: usize = 1024;
+    const BIGGEST: u64 = 64 << 20;
+    let title = |a: u64| (1 << 32..1 << 40).contains(&a);
+    let mut out = Vec::new();
+    let mut bytes = [0u8; RECORD];
+    for i in 0..MOST {
+        crate::host::copy_mapped(
+            bytes.as_mut_ptr(),
+            (table as usize + i * RECORD) as *const u8,
+            RECORD,
+            false,
+        );
+        let d = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+        let q = |at: usize| u64::from(d(at)) | u64::from(d(at + 4)) << 32;
+        let (index_format, indices, vertices) = (d(8), u64::from(d(16)), u64::from(d(20)));
+        let (ib, vb, stride) = (q(24), q(32), q(40));
+        let index_size = match (index_format, ib) {
+            (_, 0) => 0,
+            (42, _) => 4,
+            _ => 2,
+        };
+        if !title(vb)
+            || !(4..=256).contains(&stride)
+            || vertices == 0
+            || vertices >= 1 << 24
+            || indices >= 1 << 26
+            || (index_size > 0 && (!title(ib) || indices == 0))
+        {
+            break;
+        }
+        let ib_len = (indices * index_size).min(BIGGEST);
+        let vb_len = (vertices * stride).min(BIGGEST);
+        out.push((
+            if index_size > 0 { ib } else { 0 },
+            if index_size > 0 { ib_len } else { 0 },
+            vb,
+            vb_len,
+        ));
+    }
+    out
+}
+
+/// The slots the builder was asked structures' compacted sizes into (8-byte
+/// aligned addresses), for [`is_size_slot`].
+static SIZE_SLOTS: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
+    std::sync::RwLock::new(None);
+
+fn note_size_slot(slot: u64) {
+    let mut set = SIZE_SLOTS.write().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(Default::default);
+    if set.len() > 1 << 16 {
+        set.clear();
+    }
+    set.insert(slot & !7);
+}
+
+/// Whether `[at, at + len)` holds a slot the builder was asked a
+/// structure's compacted size into (only with [`slot_copies_late`]).
+pub(crate) fn is_size_slot(at: u64, len: u64) -> bool {
+    if len == 0 || len > 4096 || !slot_copies_late() {
+        return false;
+    }
+    let set = SIZE_SLOTS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(set) = set.as_ref() else {
+        return false;
+    };
+    (at & !7..at + len).step_by(8).any(|a| set.contains(&a))
+}
+
+/// Whether copies out of size slots are made once their list has run
+/// ([`is_size_slot`]): on unless `VICTORY_SLOT_COPY_LATE=0`.
+fn slot_copies_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_COPY_LATE").is_none_or(|v| v != "0"))
+}
+
 static LET_GO: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static LET_GO_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1585,6 +1675,34 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+    }
+    if builds
+        && slot_copies_late()
+        && asks_size(written, constants, threads)
+        && let [_, _, 1, ..] = *constants
+        && let Some(&slot) = written.first()
+    {
+        note_size_slot(slot);
+    }
+    if builds
+        && threads == Some([1024, 1, 1])
+        && geometry_ready()
+        && let [0, 0, 0, _, _, _, _, 1, ..] = *constants
+    {
+        for &table in addresses {
+            if !(1 << 32..1 << 40).contains(&table)
+                || table & 7 != 0
+                || !list.first_use(usize::MAX - (3 << 26) - (table / PAGE) as usize)
+            {
+                continue;
+            }
+            for (ib, ib_len, vb, vb_len) in geometry_records(table) {
+                if ib_len > 0 {
+                    m.ready(ib, ib_len);
+                }
+                m.ready(vb, vb_len);
+            }
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;

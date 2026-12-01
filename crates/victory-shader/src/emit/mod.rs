@@ -265,6 +265,33 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 /// The build of the translator: a hash of this crate's sources (`build.rs`).
 pub const SOURCE: &str = env!("VICTORY_SHADER_SOURCE_HASH");
 
+/// The iteration count after which a loop that walks a ray-tracing
+/// structure is left (`lower.rs` `walks`), unless `VICTORY_SHADER_LOOP_LIMIT`
+/// sets every limit: `VICTORY_WALK_LIMIT=<steps>`; unset or 0: no limit of
+/// its own (off by default). Part of the translation (the shader cache's key).
+pub const DEFAULT_WALK_LIMIT: u32 = 0;
+
+pub fn walk_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        crate::envs::var("VICTORY_WALK_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_WALK_LIMIT)
+    })
+}
+
+/// Whether programs that trace rays leave a texel as it was where the value
+/// to store holds a NaN (on unless `VICTORY_RT_NAN_KEEP=0`). A ray's hit read
+/// from an unmapped/zero page (a normal of length 0) gave NaNs, which the
+/// title's filters after the trace spread into black blocks over reflections;
+/// stored as 0 they were still black tiles on windows and pictures, where the
+/// texel's last value is close. Part of the translation.
+pub fn rt_nan_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_RT_NAN_KEEP").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
