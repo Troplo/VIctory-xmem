@@ -83,10 +83,41 @@ struct Sums {
 }
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
+// 0 = uninitialized, 1 = off, 2 = on
+static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static TOGGLED_FRAME: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    let init = if std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1") {
+        2
+    } else {
+        1
+    };
+    let _ = STATE.compare_exchange(0, init, Relaxed, Relaxed);
+    STATE.load(Relaxed) == 2
+}
+
+/// Toggles GPU dispatch/pass timestamp profiling (`F8` in diagnostics builds).
+/// When turning off, logs the summary for the frames captured since it started.
+pub(crate) fn toggle() -> bool {
+    let was = on();
+    let next = !was;
+    STATE.store(if next { 2 } else { 1 }, Relaxed);
+    let now = crate::frame::current();
+    if next {
+        TOGGLED_FRAME.store(now, Relaxed);
+        tracing::info!("GPU/CPU profiling started (press F8 again to stop and dump)");
+    } else {
+        let start = TOGGLED_FRAME.load(Relaxed);
+        let frames = now.saturating_sub(start).max(1) as f64;
+        tracing::info!(frames = frames as u64, "GPU/CPU profiling stopped");
+        line(frames);
+    }
+    next
 }
 
 fn ring() -> Option<&'static Ring> {

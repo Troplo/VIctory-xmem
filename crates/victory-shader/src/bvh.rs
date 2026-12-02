@@ -79,6 +79,8 @@
 
 /// The result dword for a box the ray misses, or a child that is not there.
 pub(crate) const NONE: u32 = 0xffff_ffff;
+/// The result floats for a triangle miss.
+pub(crate) const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
 
 /// The node's vertices that make triangle 0-3, by the triangle's own
 /// vertex numbers 0-2.

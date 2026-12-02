@@ -319,16 +319,19 @@ pub(crate) fn read_through(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let Some((id, index)) = forward(at >> 16) else {
-        return;
-    };
-    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
-        return;
-    };
-    if !paged.combined.load(Ordering::Relaxed)
-        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
-    {
-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+    let end = at.saturating_add(len);
+    for page in (at >> 16)..=((end.saturating_sub(1)) >> 16) {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+            continue;
+        };
+        if !paged.combined.load(Ordering::Relaxed)
+            && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
+        {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
     }
 }
 
@@ -468,7 +471,10 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let want_seen = ticks.is_multiple_of(WAVE)
+        && !pressed
+        && moves()
+        && std::env::var_os("VICTORY_RESIDENCY_SEEN").is_some_and(|v| v == "1");
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);

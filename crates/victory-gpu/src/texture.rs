@@ -59,7 +59,7 @@ pub(crate) struct Staging {
     /// the bytes of title memory read.
     first: u32,
     level0: u32,
-    read: usize,
+    pub(crate) read: usize,
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
@@ -495,12 +495,150 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     result
 }
 
+struct DmaReader {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+    readback: Option<(ID3D12Resource, *mut u8, usize)>,
+}
+
+// SAFETY: accessed only under `DMA_READER` mutex; D3D12 objects are thread-safe to use from one thread at a time.
+unsafe impl Send for DmaReader {}
+
+impl Drop for DmaReader {
+    fn drop(&mut self) {
+        if let Some((res, _, _)) = self.readback.take() {
+            // SAFETY: mapped for the lifetime of `readback`.
+            unsafe { res.Unmap(0, None) };
+        }
+    }
+}
+
+impl DmaReader {
+    fn new(device: &ID3D12Device) -> Option<Self> {
+        // SAFETY: plain D3D12 copy queue/allocator/list/fence creation.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                    ..Default::default()
+                })
+                .ok()?;
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)
+                .ok()?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+                .ok()?;
+            list.Close().ok()?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            Some(Self {
+                queue,
+                allocator,
+                list,
+                fence,
+                value: 0,
+                readback: None,
+            })
+        }
+    }
+
+    fn read(&mut self, src: &ID3D12Resource, src_off: u64, dst: &mut [u8]) -> bool {
+        let len = dst.len();
+        if self.readback.as_ref().is_none_or(|(_, _, cap)| *cap < len) {
+            if let Some((old, _, _)) = self.readback.take() {
+                // SAFETY: mapped for the lifetime of `readback`.
+                unsafe { old.Unmap(0, None) };
+            }
+            let cap = len.next_power_of_two().max(1 << 20);
+            let Some(host) = crate::host::host() else {
+                return false;
+            };
+            let Some(rb) = host.read_back_buffer(cap as u64) else {
+                return false;
+            };
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: readback buffer of `cap` bytes, mapped for CPU reading.
+            if unsafe { rb.Map(0, None, Some(&mut ptr)) }.is_err() || ptr.is_null() {
+                return false;
+            }
+            self.readback = Some((rb, ptr.cast(), cap));
+        }
+        let Some((rb, ptr, _)) = self.readback.as_ref() else {
+            return false;
+        };
+        // SAFETY: allocator/list are idle (previous fence waited), `src` and `rb` are valid buffers.
+        unsafe {
+            if self.allocator.Reset().is_err() || self.list.Reset(&self.allocator, None).is_err() {
+                return false;
+            }
+            self.list
+                .CopyBufferRegion(rb, 0, src, src_off, len as u64);
+            if self.list.Close().is_err() {
+                return false;
+            }
+            let Ok(cmd) = self.list.cast() else {
+                return false;
+            };
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.value += 1;
+            if self.queue.Signal(&self.fence, self.value).is_err() {
+                return false;
+            }
+            if self
+                .fence
+                .SetEventOnCompletion(self.value, windows::Win32::Foundation::HANDLE::default())
+                .is_err()
+            {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(*ptr, dst.as_mut_ptr(), len);
+        }
+        true
+    }
+}
+
+fn try_dma_read(start: usize, dst: &mut [u8]) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if dst.len() < 32 << 10
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_DMA").is_none_or(|v| v != "0"))
+    {
+        return false;
+    }
+    if !crate::um::touches_card(start, dst.len()) {
+        return false;
+    }
+    if !crate::um::resident(start, dst.len())
+        && crate::um::lazy::there(start, dst.len()) != Some(true)
+    {
+        return false;
+    }
+    let Some((src, off)) = crate::um::mirror_at(start as u64, dst.len() as u64) else {
+        return false;
+    };
+    let _cost = cost(1);
+    static DMA: std::sync::Mutex<Option<Option<DmaReader>>> = std::sync::Mutex::new(None);
+    let mut guard = DMA.lock().unwrap_or_else(|e| e.into_inner());
+    let reader = guard.get_or_insert_with(|| {
+        let host = crate::host::host()?;
+        DmaReader::new(&host.device)
+    });
+    let Some(reader) = reader.as_mut() else {
+        return false;
+    };
+    reader.read(&src, off, dst)
+}
+
 /// Calls `f` with the `size` bytes of title memory at `memory`, read
 /// through the kernel into this thread's read buffer; pages that are not
 /// there read as zeros. The bytes are those a read in place would see.
 fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     with_read(size, |read| {
-        crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        if !try_dma_read(memory as usize, read) {
+            crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        }
         f(read)
     })
 }
@@ -1278,18 +1416,17 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // shortcut: read again at most every 6 frames (skipping unmapped
+            // pages directly via copy_sparse without a doomed bulk fault).
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if last.partial.is_some_and(|at| frame < at + 6) {
                 return 0;
             }
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                crate::host::copy_sparse(read.as_mut_ptr(), self.memory, size);
                 let hash = digest(read);
                 if last.hash == Some(hash) {
                     return false;
@@ -1709,42 +1846,40 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 
 #[track_caller]
 fn readable_plain(at: usize, len: usize, all: bool) -> (usize, usize) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
-    let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
+    let first = at / KERNEL_PAGE;
+    let last = at.saturating_add(len - 1) / KERNEL_PAGE;
     let of = last - first + 1;
     let mut there = 0;
-    // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
-    let mut page = first;
-    while page <= last {
-        let n = (last - page + 1).min(info.len());
-        for (i, entry) in info[..n].iter_mut().enumerate() {
-            entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
-        }
-        // SAFETY: `n` entries of the size given; our own process.
-        let asked = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                info.as_mut_ptr().cast(),
-                (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
-            )
-        } != 0;
-        for (i, entry) in info[..n].iter().enumerate() {
-            // Bit 0 of the answer: the page is in the working set.
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
-                there += 1;
-            } else if all {
+    let mut cur = first * KERNEL_PAGE;
+    let end = (last + 1) * KERNEL_PAGE;
+    while cur < end {
+        // SAFETY: VirtualQuery inspects the address range and fills `info`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) };
+        if queried != size_of_val(&info) || info.RegionSize == 0 {
+            if all {
                 return (there, of);
             }
+            cur += KERNEL_PAGE;
+            continue;
         }
-        page += n;
+        let region_end = (info.BaseAddress as usize)
+            .saturating_add(info.RegionSize)
+            .min(end);
+        let pages = region_end.saturating_sub(cur) / KERNEL_PAGE;
+        let ok = info.State == MEM_COMMIT
+            && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+            && info.Protect != 0;
+        if ok {
+            there += pages;
+        } else if all {
+            return (there, of);
+        }
+        cur = region_end;
     }
     (there, of)
 }

@@ -70,11 +70,30 @@ pub(crate) fn line() {
     );
 }
 
+static ROOM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub(crate) fn room_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_ROOM_TIMING").is_some_and(|v| v == "1" || v == "sum")
-    })
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = ROOM_STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    let init = if std::env::var_os("VICTORY_ROOM_TIMING").is_some_and(|v| v == "1" || v == "sum")
+    {
+        2
+    } else {
+        1
+    };
+    let _ = ROOM_STATE.compare_exchange(0, init, Relaxed, Relaxed);
+    ROOM_STATE.load(Relaxed) == 2
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn set_on(yes: bool) {
+    ROOM_STATE.store(
+        if yes { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 fn room_sum() -> bool {

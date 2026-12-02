@@ -292,6 +292,15 @@ pub fn rt_nan_keep() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_RT_NAN_KEEP").is_none_or(|v| v != "0"))
 }
 
+/// Whether title memory read by address (`lower.rs` `memory_waterfall`, and
+/// the ray-tracing node test) takes one copy's view for the wave in a loop
+/// over the lanes' copies (on unless `VICTORY_MEMORY_WATERFALL=0`). Not in
+/// pixel shaders either way (helper lanes). Part of the translation.
+pub fn memory_waterfall() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_MEMORY_WATERFALL").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {

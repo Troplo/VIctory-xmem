@@ -274,6 +274,8 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             .ok_or_else(|| format!("{DLL} has no {}", name.to_string_lossy()))
     };
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
+    hook_d3dkmt_umdrivername();
+    preload_amdxc64();
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
     let (provider_id, version) = select_version(query, &device)?;
@@ -291,6 +293,124 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
         }
     };
     Ok((host, version))
+}
+
+/// System Wine does not implement `NtGdiDdDDIQueryAdapterInfo` for
+/// `KMTQAITYPE_UMDRIVERNAME` (`type == 0`), so `amd_fidelityfx_upscaler_dx12.dll`
+/// never learns the driver DLL name (`amdxc64.dll`). Hook `D3DKMTQueryAdapterInfo`
+/// when it is a standard x64 syscall stub and answer `type == 0` with `amdxc64.dll`.
+fn hook_d3dkmt_umdrivername() {
+    use std::sync::Once;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+    };
+
+    #[repr(C)]
+    struct QueryAdapterInfo {
+        adapter: u32,
+        kind: u32,
+        data: *mut c_void,
+        size: u32,
+    }
+    type QueryFn = unsafe extern "system" fn(*mut QueryAdapterInfo) -> i32;
+
+    static HOOKED: Once = Once::new();
+    static ORIG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "system" fn hooked(info: *mut QueryAdapterInfo) -> i32 {
+        // SAFETY: `info` is the caller's D3DKMT_QUERYADAPTERINFO struct.
+        unsafe {
+            if !info.is_null() && (*info).kind == 0 && !(*info).data.is_null() {
+                let size = (*info).size as usize;
+                // `amd_fidelityfx_upscaler_dx12.dll` queries `KMTQAITYPE_UMDRIVERPRIVATE`
+                // (`type == 0`, 0x260 bytes) for the AMD family/revision at +0x30/+0x34.
+                // 0x95 (149, RDNA3) enables the native INT8 FSR 4.1 path.
+                if size == 0x260 {
+                    let base = (*info).data.cast::<u8>();
+                    base.add(0x30).cast::<u32>().write_unaligned(1);
+                    base.add(0x34).cast::<u32>().write_unaligned(0x95);
+                    return 0;
+                }
+                const NAME: &[u16] = &[
+                    b'a' as u16, b'm' as u16, b'd' as u16, b'x' as u16, b'c' as u16, b'6' as u16,
+                    b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+                ];
+                let need = 4 + NAME.len() * 2;
+                if size >= need {
+                    // `KMTQAITYPE_UMDRIVERNAME` passes `D3DKMT_UMDFILENAMEINFO`:
+                    // 4-byte `KMTUMDVERSION` followed by `WCHAR UmdFileName[260]`.
+                    std::ptr::copy_nonoverlapping(
+                        NAME.as_ptr(),
+                        (*info).data.cast::<u16>().add(2),
+                        NAME.len(),
+                    );
+                    return 0;
+                }
+            }
+            let orig: QueryFn =
+                std::mem::transmute(ORIG.load(std::sync::atomic::Ordering::Acquire));
+            orig(info)
+        }
+    }
+
+    HOOKED.call_once(|| unsafe {
+        let gdi32 = LoadLibraryA(c"gdi32.dll".as_ptr().cast());
+        if gdi32.is_null() {
+            return;
+        }
+        let Some(target) = GetProcAddress(gdi32, c"D3DKMTQueryAdapterInfo".as_ptr().cast()) else {
+            return;
+        };
+        let target_ptr = target as *mut u8;
+        let head = std::slice::from_raw_parts(target_ptr, 16);
+        // Standard x64 syscall stub:
+        //   4c 8b d1             mov r10, rcx
+        //   b8 xx xx xx xx       mov eax, <syscall>
+        //   f6 04 25 ...         test byte ptr [0x7ffe0308], 1
+        if head[..4] != [0x4c, 0x8b, 0xd1, 0xb8] || head[8..11] != [0xf6, 0x04, 0x25] {
+            return;
+        }
+        let tramp = VirtualAlloc(null_mut(), 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            .cast::<u8>();
+        if tramp.is_null() {
+            return;
+        }
+        std::ptr::copy_nonoverlapping(target_ptr, tramp, 16);
+        let resume = (target_ptr as usize + 16) as u64;
+        *tramp.add(16) = 0x48;
+        *tramp.add(17) = 0xb8;
+        std::ptr::copy_nonoverlapping(resume.to_le_bytes().as_ptr(), tramp.add(18), 8);
+        *tramp.add(26) = 0xff;
+        *tramp.add(27) = 0xe0;
+        ORIG.store(tramp as usize, std::sync::atomic::Ordering::Release);
+
+        let mut old = 0u32;
+        if VirtualProtect(target_ptr.cast(), 12, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+            let dest = (hooked as *const () as usize) as u64;
+            *target_ptr = 0x48;
+            *target_ptr.add(1) = 0xb8;
+            std::ptr::copy_nonoverlapping(dest.to_le_bytes().as_ptr(), target_ptr.add(2), 8);
+            *target_ptr.add(10) = 0xff;
+            *target_ptr.add(11) = 0xe0;
+            VirtualProtect(target_ptr.cast(), 12, old, &mut old);
+        }
+    });
+}
+
+/// `amd_fidelityfx_upscaler_dx12.dll` resolves `amdxc64.dll` via
+/// `GetModuleHandleW` (assuming the D3D12 driver already loaded it), so ensure
+/// `amdxc64.dll` is loaded into the process before `ffxQuery`.
+fn preload_amdxc64() {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
+    // SAFETY: NUL-terminated ASCII DLL name.
+    let h = unsafe { LoadLibraryA(c"amdxc64.dll".as_ptr().cast()) };
+    if h.is_null() {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "amdxc64.dll did not preload for FSR 4.1"
+        );
+    }
 }
 
 fn is_fsr_4_1(name: &str) -> bool {

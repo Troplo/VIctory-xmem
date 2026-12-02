@@ -2264,9 +2264,19 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled: their dynamic
-/// descriptor slots, upload memory and scratch chunks are held until then, and
-/// a frame's lists held all at once ran the slots out before (run 45).
-const LATE_MOST: usize = 256;
+/// descriptor slots, upload memory and scratch chunks are held until then.
+/// Driving scenes send ~240 lists/frame, so 256 caused frequent 12+ ms stalls;
+/// default 512 (overridable via `VICTORY_LATE_MOST`).
+fn late_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(512)
+    })
+}
 
 struct PlacedFlight {
     number: u64,
@@ -2990,7 +3000,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3131,7 +3141,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -3848,7 +3858,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -3856,7 +3866,7 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else {
             LINE_MOVED.notify_one();
         }
@@ -6416,6 +6426,10 @@ impl Batch {
                 .collect();
             crate::watch::ask_ahead(&ranges);
         }
+        let mut due = due;
+        if due.len() > 1 {
+            due.sort_unstable_by_key(|s| std::cmp::Reverse(s.read));
+        }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
@@ -6487,7 +6501,8 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = crate::clock::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
+        let mut due = std::mem::take(&mut self.due);
+        due.sort_unstable_by_key(|s| std::cmp::Reverse(s.read));
         crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(
@@ -6647,11 +6662,33 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     );
 }
 
+/// Reads `[src, src + len)` into `dst` skipping unmapped/hole regions without
+/// first attempting a doomed bulk read that would fault.
+pub(crate) fn copy_sparse(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::Fallbacks, 1);
+    #[cfg(feature = "diagnostics")]
+    let sparse = crate::clock::Instant::now();
+    if len >= 4096 {
+        read_sparse(src, dst, len);
+    } else {
+        read_pieces(src, dst, len);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::SparseUs,
+        sparse.elapsed().as_micros() as u64,
+    );
+}
+
 /// After a failed bulk read into host memory, skip contiguous holes. Never
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
     let mut offset = 0;
     while offset < len {
@@ -6690,7 +6727,10 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             offset += remaining;
             continue;
         }
-        if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+        if info.State != MEM_COMMIT
+            || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+            || info.Protect == 0
+        {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.

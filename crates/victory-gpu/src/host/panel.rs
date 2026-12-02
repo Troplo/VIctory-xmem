@@ -31,8 +31,8 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DOWN, VK_F3, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+    GetAsyncKeyState, VK_ADD, VK_DOWN, VK_F3, VK_F8, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS,
+    VK_OEM_PLUS, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -250,6 +250,7 @@ fn apply(chord: Chord) {
 #[derive(Default)]
 struct Hotkeys {
     f3: bool,
+    f8: bool,
     chorded: bool,
     held: u16,
 }
@@ -260,6 +261,12 @@ impl Hotkeys {
             *self = Hotkeys::default();
             return;
         }
+        let f8 = key_down(VK_F8);
+        #[cfg(feature = "diagnostics")]
+        if f8 && !self.f8 {
+            super::rtstamps::toggle();
+        }
+        self.f8 = f8;
         let f3 = key_down(VK_F3);
         let mut held = 0u16;
         for (i, &(vk, _)) in CHORDS.iter().enumerate() {

@@ -156,43 +156,57 @@ fn geometry_ready() -> bool {
 fn geometry_records(table: u64) -> Vec<(u64, u64, u64, u64)> {
     const RECORD: usize = 48;
     const MOST: usize = 1024;
+    const CHUNK: usize = 64;
     const BIGGEST: u64 = 64 << 20;
     let title = |a: u64| (1 << 32..1 << 40).contains(&a);
     let mut out = Vec::new();
-    let mut bytes = [0u8; RECORD];
-    for i in 0..MOST {
-        crate::host::copy_mapped(
-            bytes.as_mut_ptr(),
-            (table as usize + i * RECORD) as *const u8,
-            RECORD,
-            false,
-        );
-        let d = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-        let q = |at: usize| u64::from(d(at)) | u64::from(d(at + 4)) << 32;
-        let (index_format, indices, vertices) = (d(8), u64::from(d(16)), u64::from(d(20)));
-        let (ib, vb, stride) = (q(24), q(32), q(40));
-        let index_size = match (index_format, ib) {
-            (_, 0) => 0,
-            (42, _) => 4,
-            _ => 2,
-        };
-        if !title(vb)
-            || !(4..=256).contains(&stride)
-            || vertices == 0
-            || vertices >= 1 << 24
-            || indices >= 1 << 26
-            || (index_size > 0 && (!title(ib) || indices == 0))
-        {
-            break;
+    let mut buf = [0u8; RECORD * CHUNK];
+    let mut i = 0;
+    while i < MOST {
+        let count = CHUNK.min(MOST - i);
+        let chunk_bytes = count * RECORD;
+        let addr = (table as usize + i * RECORD) as *const u8;
+        let bulk_ok = crate::host::read_into(addr, &mut buf[..chunk_bytes]);
+        for j in 0..count {
+            let bytes = if bulk_ok {
+                &buf[j * RECORD..(j + 1) * RECORD]
+            } else {
+                crate::host::copy_mapped(
+                    buf[..RECORD].as_mut_ptr(),
+                    (table as usize + (i + j) * RECORD) as *const u8,
+                    RECORD,
+                    false,
+                );
+                &buf[..RECORD]
+            };
+            let d = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            let q = |at: usize| u64::from(d(at)) | u64::from(d(at + 4)) << 32;
+            let (index_format, indices, vertices) = (d(8), u64::from(d(16)), u64::from(d(20)));
+            let (ib, vb, stride) = (q(24), q(32), q(40));
+            let index_size = match (index_format, ib) {
+                (_, 0) => 0,
+                (42, _) => 4,
+                _ => 2,
+            };
+            if !title(vb)
+                || !(4..=256).contains(&stride)
+                || vertices == 0
+                || vertices >= 1 << 24
+                || indices >= 1 << 26
+                || (index_size > 0 && (!title(ib) || indices == 0))
+            {
+                return out;
+            }
+            let ib_len = (indices * index_size).min(BIGGEST);
+            let vb_len = (vertices * stride).min(BIGGEST);
+            out.push((
+                if index_size > 0 { ib } else { 0 },
+                if index_size > 0 { ib_len } else { 0 },
+                vb,
+                vb_len,
+            ));
         }
-        let ib_len = (indices * index_size).min(BIGGEST);
-        let vb_len = (vertices * stride).min(BIGGEST);
-        out.push((
-            if index_size > 0 { ib } else { 0 },
-            if index_size > 0 { ib_len } else { 0 },
-            vb,
-            vb_len,
-        ));
+        i += count;
     }
     out
 }

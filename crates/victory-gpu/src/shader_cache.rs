@@ -94,6 +94,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_CLONE_BOUND",
             "VICTORY_RT_NAN_KEEP",
             "VICTORY_WALK_LIMIT",
+            "VICTORY_MEMORY_WATERFALL",
             "VICTORY_PACK16",
             "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
             "VICTORY_NAN_GUARD",

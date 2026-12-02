@@ -56,6 +56,7 @@ enum NodeAt {
         low: V,
         high: V,
         mapped: V,
+        slot: V,
     },
 }
 
@@ -191,13 +192,14 @@ impl<'a> Lower<'a> {
                     // One look for the node's copy, before the branches: a
                     // node is 64 bytes on 64, so its first half lies in one
                     // 64 KiB page whatever its kind.
-                    let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                    let (handle, byte, mapped, slot) = self.bvh_memory(low, high, guard);
                     Some(NodeAt::Memory {
                         handle,
                         byte,
                         low,
                         high,
                         mapped,
+                        slot,
                     })
                 };
                 match read {
@@ -211,7 +213,30 @@ impl<'a> Lower<'a> {
             Test::Card(_, _, at) => at,
         };
         let zero = self.s.m.i32(0);
-        let gate = self.begin_guarded(guard);
+        let over = self.walk_over(b);
+        let c = self.cur;
+        let (k4o, k6o) = (self.s.m.i32(4), self.s.m.i32(6));
+        let pair_o = self.s.m.bin(c, Bin::And, pointer, k6o);
+        let box_o = self.s.m.cmp(c, pred::EQ, pair_o, k4o);
+        let outside: Vec<V> = (0..4)
+            .map(|k| {
+                let none = self.s.m.i32(bvh::NONE);
+                let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                self.s.m.select(c, box_o, none, miss)
+            })
+            .collect();
+        let gate_on = match (guard, over) {
+            (g, None) => g,
+            (g, Some(over)) => {
+                let on = self.s.m.bool(true);
+                let go = self.s.m.bin(c, Bin::Xor, over, on);
+                Some(match g {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, go),
+                    None => go,
+                })
+            }
+        };
+        let gate = self.begin_guarded(gate_on);
         if self.ray_probe {
             self.ray_probe_increment(0, None);
         }
@@ -239,7 +264,54 @@ impl<'a> Lower<'a> {
                 }
                 results.extend(found.map(|r| (r, zero)));
             }
-            Test::Inline(at, span) => {
+            Test::Inline(mut at, span) => {
+                let waterfall = if let (
+                    NodeAt::Memory {
+                        slot,
+                        low,
+                        high,
+                        byte,
+                        mapped,
+                        ..
+                    },
+                    false,
+                    true,
+                ) = (at, self.s.pixel, crate::emit::memory_waterfall())
+                {
+                    let (header, body, latch) = (
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                    );
+                    let c = self.cur;
+                    self.s.m.terminate(c, Term::Br(header));
+                    self.s.flags |= flags::WAVE_OPS;
+                    let i32t = self.s.t.i32;
+                    let first = self.s.op(
+                        header,
+                        "waveReadLaneFirst.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        118,
+                        &[slot],
+                    );
+                    let mine = self.s.m.cmp(header, pred::EQ, slot, first);
+                    self.s.m.terminate(header, Term::CondBr(mine, body, latch));
+                    self.cur = body;
+                    let handle = self.bvh_handle(first, false);
+                    at = NodeAt::Memory {
+                        slot: first,
+                        handle,
+                        byte,
+                        low,
+                        high,
+                        mapped,
+                    };
+                    Some((header, latch, mine))
+                } else {
+                    None
+                };
+                let head = self.cur;
                 let pair = self.s.m.bin(head, Bin::And, pointer, k6);
                 let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
                 let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -282,7 +354,19 @@ impl<'a> Lower<'a> {
                         Some(inside) => self.s.m.select(join, inside, phi, none),
                         None => phi,
                     };
-                    results.push((result, zero));
+                    results.push((result, outside[k]));
+                }
+                if let Some((header, latch, mine)) = waterfall {
+                    let exit = self.s.m.new_block();
+                    let end = self.cur;
+                    self.s.m.terminate(end, Term::Br(latch));
+                    for r in &mut results {
+                        let (phi, none) = (self.s.m.phi(latch, i32t), self.s.m.undef(i32t));
+                        self.s.m.set_phi(phi, vec![(r.0, end), (none, header)]);
+                        r.0 = phi;
+                    }
+                    self.s.m.terminate(latch, Term::CondBr(mine, exit, header));
+                    self.cur = exit;
                 }
             }
         }
@@ -308,6 +392,7 @@ impl<'a> Lower<'a> {
                 self.loop_probe_store(crate::emit::loop_probe::NODE + k as u32, w);
             }
         }
+        let i32t = self.s.t.i32;
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
@@ -406,7 +491,7 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -423,7 +508,7 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (handle, at, inside, slot);
         }
         // (An address past the directory's 40 bits is past its last entry.)
         let top = self.s.m.i32(0xff);
@@ -435,9 +520,18 @@ impl<'a> Lower<'a> {
             40,
             &[high, top],
         );
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (slot, byte) = self.memory_slot(low, high, guard, false);
         let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let handle = self.memory_handle_at(slot, true);
+        (handle, byte, mapped, slot)
+    }
+
+    fn bvh_handle(&mut self, slot: V, nonuniform: bool) -> V {
+        #[cfg(test)]
+        if TEST_MEMORY.get().is_some() {
+            return self.s.heap_handle(self.cur, slot, false, (11, 0));
+        }
+        self.memory_handle_at(slot, nonuniform)
     }
 
     /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
@@ -452,13 +546,14 @@ impl<'a> Lower<'a> {
             NodeAt::Memory { low, high, .. } => {
                 let (low, high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
+                let (handle, byte, mapped, slot) = self.bvh_memory(low, high, None);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
                     mapped,
+                    slot,
                 }
             }
         }
