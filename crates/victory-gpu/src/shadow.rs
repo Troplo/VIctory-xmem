@@ -1858,6 +1858,9 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
     std::sync::RwLock::new(BTreeMap::new());
 
+/// Held while [`loose`] makes a window: one made at a time, outside [`LOOSE`]'s lock.
+static MAKING: Mutex<()> = Mutex::new(());
+
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let named = window_of(address, end, WINDOW);
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -1885,21 +1888,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    // A new window is made one at a time ([`MAKING`]) outside [`LOOSE`]'s write
+    // lock so other recording threads looking up existing windows keep going.
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = named;
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
     }
     // In unified memory the window is the title's own memory, with nothing
     // to copy.
-    if let Some(placed) = crate::um::place_for(start, len, true) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    let shadow = Arc::new(Shadow::hole(start, len, true)?);
+    let shadow = if let Some(placed) = crate::um::place_for(start, len, true) {
+        Arc::new(Shadow::placed(placed, start, len, true))
+    } else {
+        Arc::new(Shadow::hole(start, len, true)?)
+    };
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)

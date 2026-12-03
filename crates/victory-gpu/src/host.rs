@@ -3232,6 +3232,7 @@ pub(crate) mod image_fence;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub mod node_test;
+mod pace;
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -7186,6 +7187,61 @@ struct Presenter {
     framegen: Option<crate::framegen::Presentation>,
     present_timing: crate::framegen::PresentTiming,
     last_present: Option<std::time::Instant>,
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Calls `Present` on the swap chain, updates framegen/timing/meter state,
+    /// and returns whether the present succeeded.
+    fn show(&mut self, frame: u64, generated: bool) -> bool {
+        let mut showing = crate::timeline::span("the host's Present");
+        let timing = crate::framegen::PresentTiming::enabled();
+        let adaptive = crate::um::residency::adaptive();
+        let started = (timing || adaptive).then(std::time::Instant::now);
+        // The proxy paces generated frames against the display.
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let status = unsafe { self.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0)) };
+        if let Some(started) = started {
+            if adaptive && status == windows::Win32::Foundation::S_OK {
+                if let Some(last) = self.last_present.replace(started) {
+                    crate::um::residency::present_interval(started.duration_since(last));
+                }
+            } else {
+                self.last_present = None;
+            }
+            if timing {
+                let generated_count = self.framegen.as_ref().map_or(0, |fg| fg.generated_count());
+                self.present_timing.record(
+                    &self.swap_chain,
+                    frame,
+                    started,
+                    status,
+                    generated_count,
+                    generated,
+                );
+            }
+        }
+        if generated && let Some(fg) = &mut self.framegen {
+            if status.is_ok() {
+                fg.presented(&self.swap_chain, frame);
+            } else {
+                tracing::warn!(
+                    ?status,
+                    frame,
+                    "FidelityFX frame generation: present failed; off"
+                );
+                fg.present_failed(&self.swap_chain, status.0 as u32);
+            }
+        }
+        self.pace.shown(std::time::Instant::now());
+        showing.next("the frame meter");
+        if status == windows::Win32::Foundation::S_OK {
+            self.panel.frame(self.meter.line_due());
+        }
+        let presented = self.meter.record_present(self.hwnd, status);
+        showing.end();
+        presented
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -7787,6 +7843,11 @@ impl Host {
                 }
             }
         }
+        // If a previous present is still held by `pace`, show it before
+        // querying the next back buffer index.
+        if let Some(held) = p.pace.take(true) {
+            p.show(held, false);
+        }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
@@ -8105,51 +8166,17 @@ impl Host {
             if p.framegen.is_some() && crate::framegen::proxy_failed() {
                 return None;
             }
-            let mut showing = crate::timeline::span("the host's Present");
-            let timing = crate::framegen::PresentTiming::enabled();
-            let adaptive = crate::um::residency::adaptive();
-            let started = (timing || adaptive).then(std::time::Instant::now);
-            // The proxy paces generated frames against the display.
-            let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            if let Some(started) = started {
-                if adaptive && status == windows::Win32::Foundation::S_OK {
-                    if let Some(last) = p.last_present.replace(started) {
-                        crate::um::residency::present_interval(started.duration_since(last));
-                    }
-                } else {
-                    p.last_present = None;
-                }
-                if timing {
-                    let generated_count = p.framegen.as_ref().map_or(0, |fg| fg.generated_count());
-                    p.present_timing.record(
-                        &p.swap_chain,
-                        frame,
-                        started,
-                        status,
-                        generated_count,
-                        generated,
-                    );
+            if !generated && p.framegen.is_none() && pace::on() {
+                let now = std::time::Instant::now();
+                if let Some(due) = p.pace.ready(now) && pace::wake_at(due) {
+                    p.pace.hold(frame, due, now);
+                    #[cfg(feature = "diagnostics")]
+                    return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+                    #[cfg(not(feature = "diagnostics"))]
+                    return Some(false);
                 }
             }
-            if generated && let Some(fg) = &mut p.framegen {
-                if status.is_ok() {
-                    fg.presented(&p.swap_chain, frame);
-                } else {
-                    tracing::warn!(
-                        ?status,
-                        frame,
-                        "FidelityFX frame generation: present failed; off"
-                    );
-                    fg.present_failed(&p.swap_chain, status.0 as u32);
-                }
-            }
-            showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK {
-                p.panel.frame(p.meter.line_due());
-            }
-            let presented = p.meter.record_present(p.hwnd, status);
-            showing.end();
-            if !presented {
+            if !p.show(frame, generated) {
                 return None;
             }
             #[cfg(feature = "diagnostics")]
@@ -8157,6 +8184,19 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Shows a present held back by [`pace`] when its due time arrives.
+    pub(crate) fn show_held(&self) -> Option<std::time::Instant> {
+        let mut guard = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = guard.as_mut()?;
+        let (_, due) = p.pace.held?;
+        if std::time::Instant::now() < due {
+            return Some(due);
+        }
+        let frame = p.pace.take(false)?;
+        p.show(frame, false);
+        None
     }
 
     fn presenter(
@@ -8215,6 +8255,7 @@ impl Host {
                 framegen,
                 present_timing: Default::default(),
                 last_present: None,
+                pace: pace::Pace::default(),
             })
         }
     }

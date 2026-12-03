@@ -393,6 +393,31 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back a list's dynamic slot ranges under one `SHADER_HEAPS` read lock
+/// and one heap lock per heap.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut start = 0;
+    while start < ranges.len() {
+        let heap = ranges[start].0;
+        let end = ranges[start..]
+            .iter()
+            .position(|&(h, _, _)| h != heap)
+            .map_or(ranges.len(), |i| start + i);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(ranges[start..end].iter().map(|&(_, first, n)| (first, n)));
+        }
+        start = end;
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

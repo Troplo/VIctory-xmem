@@ -177,6 +177,9 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// Per-thread runs of dynamic slots taken from `next` in one go
+    /// ([`dynamic_chunk`]): `(next, end)` of each, indexed by [`chunk_index`].
+    chunks: [Mutex<(u32, u32)>; CHUNKS],
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1653,6 +1656,40 @@ pub(crate) fn probe_view_limit() {
 /// upstream PR #336 takes 2^18).
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// How many per-thread runs of dynamic slots a heap keeps ([`HostHeap::dynamic`]).
+const CHUNKS: usize = 16;
+
+/// `VICTORY_DYNAMIC_CHUNK=<slots>` (default 256; 0 disables): each recording
+/// thread takes dynamic slots from the heap that many at a time and hands its
+/// tables out of them without the heap's lock, giving back what is left when it
+/// takes the next run (slots go back per list, as ever).
+fn dynamic_chunk() -> u32 {
+    static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("VICTORY_DYNAMIC_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256)
+            .min(DYNAMIC / 64)
+    })
+}
+
+/// This thread's run ([`CHUNKS`] of them; threads past that share).
+fn chunk_index() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % CHUNKS);
+    INDEX.with(|i| *i)
+}
+
+/// `n` slots from the run `(next, end)`: the first's index, the run moved past them.
+fn bump(run: &mut (u32, u32), n: u32) -> Option<u32> {
+    let (next, end) = *run;
+    (end - next >= n && n > 0).then(|| {
+        run.0 = next + n;
+        next
+    })
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null` (0:
 /// none): up to four times as many where the host heap has the room. 2^18 ran
 /// out in the title's bigger places (session play-1125-0127: 27,000 to 35,000
@@ -1806,6 +1843,7 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            chunks: [const { Mutex::new((0, 0)) }; CHUNKS],
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -1944,16 +1982,66 @@ impl HostHeap {
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+        let chunk = dynamic_chunk();
+        if chunk > 0 && n < chunk {
+            let mut own = self.chunks[chunk_index()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(first) = bump(&mut own, n) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(
+                    crate::copystat::C::DynamicNs,
+                    started.elapsed().as_nanos() as u64,
+                );
+                let first = self.count + first;
+                for index in first..first + n {
+                    self.table_word(index, 0);
+                }
+                return Some(first);
+            }
+            let leftover = (own.0, own.1 - own.0);
+            *own = (0, 0);
+            if let Some(run) = self.take_from_next(chunk, (leftover.1 > 0).then_some(leftover)) {
+                *own = (run + n, run + chunk);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(
+                    crate::copystat::C::DynamicNs,
+                    started.elapsed().as_nanos() as u64,
+                );
+                let first = self.count + run;
+                for index in first..first + n {
+                    self.table_word(index, 0);
+                }
+                return Some(first);
+            }
+        }
+        let first = self.take_from_next(n, None)?;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::DynamicNs,
+            started.elapsed().as_nanos() as u64,
+        );
+        let first = self.count + first;
+        for index in first..first + n {
+            self.table_word(index, 0);
+        }
+        Some(first)
+    }
+
+    fn take_from_next(&self, n: u32, give_back: Option<(u32, u32)>) -> Option<u32> {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
+        if let Some((at, len)) = give_back {
+            self.release_locked(taken, at, len);
+        }
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
+        let n_usize = n as usize;
         // Search from `next` on, then from the start (extending past cursor by
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
+        let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
         let starts = (cursor..end).chain(0..second_end);
         let mut run = 0;
         let mut found = None;
@@ -1965,42 +2053,29 @@ impl HostHeap {
             }
             last = at;
             run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
+            if run == n_usize {
+                found = Some(at + 1 - n_usize);
                 break;
             }
         }
         let Some(first) = found else {
             if enough {
                 self.too_long
-                    .fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(n, "no free dynamic descriptor slots: a table is not made")
             });
             #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
+            crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
             return None;
         };
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(
-            crate::copystat::C::DynamicNs,
-            started.elapsed().as_nanos() as u64,
-        );
-        taken[first..first + n].fill(true);
+        taken[first..first + n_usize].fill(true);
         self.free
-            .fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        let first = self.count + first as u32;
-        for index in first..first + n as u32 {
-            self.table_word(index, 0);
-        }
-        Some(first)
+            .fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + n_usize) % end) as u32;
+        Some(first as u32)
     }
 
     fn table_word(&self, index: u32, word: u32) {
@@ -2974,9 +3049,23 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        self.release_locked(&mut guard.1, at, n);
+    }
+
+    /// Gives back every `(first, n)` range in one lock acquisition.
+    pub(crate) fn release_batch(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        for (first, n) in ranges {
+            if let Some(at) = first.checked_sub(self.count) {
+                self.release_locked(&mut guard.1, at, n);
+            }
+        }
+    }
+
+    fn release_locked(&self, taken: &mut [bool], at: u32, n: u32) {
         let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        if let Some(slots) = taken.get_mut(at as usize..end) {
+            let given = slots.iter().filter(|t| **t).count() as u32;
             self.free
                 .fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long
